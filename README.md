@@ -1,12 +1,12 @@
 # shlam-ai-recognizer
 
-Sequential batch analyzer for drilled rock material images. The app sends images to a custom OpenAI-compatible server through the Responses API and writes one JSON analysis file per image.
+Sequential batch analyzer for drilled rock material images. The app sends images to a custom OpenAI-compatible server through the Chat Completions API and writes one JSON analysis file per image.
 
 ## Requirements
 
 - Homebrew Python available as `python3.14`
 - `uv`
-- OpenAI-compatible server that supports `POST /v1/responses` with image inputs
+- OpenAI-compatible server that supports `POST /v1/chat/completions` with image inputs
 
 ## Setup
 
@@ -52,6 +52,14 @@ Disable the progress bar explicitly:
 uv run shlam-ai-recognizer run --config config.toml --no-progress
 ```
 
+Run in detached non-interactive mode:
+
+```bash
+uv run shlam-ai-recognizer run --config config.toml --detached
+```
+
+Default mode is interactive: it shows a progress bar plus timestamped per-image messages. Detached mode suppresses per-image console messages and writes run details to the log file in the output directory.
+
 ## Outputs
 
 For an input file named `sample.jpg`, the output is:
@@ -61,6 +69,14 @@ output/sample.jpg-анализ.json
 ```
 
 Only the parsed model answer is saved. If one image fails or returns invalid JSON, the app continues with the next image and exits with a nonzero status at the end.
+
+Errors and debug details are written to:
+
+```text
+output/shlam-ai-recognizer.log
+```
+
+For invalid JSON responses, the log includes the raw assistant response.
 
 ## Context
 

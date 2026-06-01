@@ -3,11 +3,15 @@ from __future__ import annotations
 import base64
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 import json
+from json import JSONDecodeError
 import mimetypes
 import os
 from pathlib import Path
+import re
 import sys
+import traceback
 from typing import Any, Protocol
 
 from dotenv import load_dotenv
@@ -19,18 +23,32 @@ from .config import AppConfig
 
 
 OUTPUT_SUFFIX = "-анализ.json"
+LOG_FILE_NAME = "shlam-ai-recognizer.log"
+FENCED_JSON_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL | re.IGNORECASE)
+
+
+class MessageProtocol(Protocol):
+    content: str | None
+
+
+class ChoiceProtocol(Protocol):
+    message: MessageProtocol
 
 
 class ResponseProtocol(Protocol):
-    output_text: str
+    choices: Sequence[ChoiceProtocol]
 
 
-class ResponsesProtocol(Protocol):
+class CompletionsProtocol(Protocol):
     def create(self, **kwargs: Any) -> ResponseProtocol: ...
 
 
+class ChatProtocol(Protocol):
+    completions: CompletionsProtocol
+
+
 class ClientProtocol(Protocol):
-    responses: ResponsesProtocol
+    chat: ChatProtocol
 
 
 @dataclass(frozen=True)
@@ -39,11 +57,13 @@ class ImageResult:
     output: Path
     status: str
     error: str | None = None
+    debug: str | None = None
 
 
 @dataclass(frozen=True)
 class BatchResult:
     results: list[ImageResult]
+    log_file: Path | None = None
 
     @property
     def failed_count(self) -> int:
@@ -73,12 +93,18 @@ def run_batch(
     *,
     overwrite: bool = False,
     no_progress: bool = False,
+    detached: bool = False,
     client_factory: Callable[[AppConfig], ClientProtocol] = build_client,
     console: Console | None = None,
 ) -> BatchResult:
     console = console or Console(stderr=True)
     _validate_inputs(config)
     config.paths.output_dir.mkdir(parents=True, exist_ok=True)
+    log_file = config.paths.output_dir / LOG_FILE_NAME
+    _write_log(log_file, "Run started")
+    _write_log(log_file, f"Images directory: {config.paths.images_dir}")
+    _write_log(log_file, f"Output directory: {config.paths.output_dir}")
+    _write_log(log_file, f"Model: {config.server.model}")
 
     instruction = config.paths.instruction_file.read_text(encoding="utf-8").strip()
     if not instruction:
@@ -86,14 +112,17 @@ def run_batch(
 
     images = discover_images(config.paths.images_dir, config.processing.supported_extensions)
     if not images:
-        console.print(f"No supported images found in {config.paths.images_dir}")
-        return BatchResult(results=[])
+        message = f"No supported images found in {config.paths.images_dir}"
+        _write_log(log_file, message)
+        if not detached:
+            console.print(message)
+        return BatchResult(results=[], log_file=log_file)
 
     client = client_factory(config)
     previous_answers: list[Any] = []
     results: list[ImageResult] = []
 
-    use_progress = not no_progress and console.is_terminal
+    use_progress = not detached and not no_progress and console.is_terminal
     if use_progress:
         progress = Progress(
             TextColumn("[progress.description]{task.description}"),
@@ -106,6 +135,9 @@ def run_batch(
         with progress:
             task_id = progress.add_task("Analyzing images", total=len(images))
             for image in images:
+                progress.console.print(
+                    f"{_time_marker()} [{len(results) + 1}/{len(images)}] {image.name}"
+                )
                 result = _process_one(
                     config,
                     client,
@@ -114,11 +146,13 @@ def run_batch(
                     previous_answers,
                     overwrite=overwrite,
                 )
-                _record_result(result, previous_answers, results)
+                _record_result(result, previous_answers, results, log_file=log_file)
+                _print_interactive_result(progress.console, result, log_file)
                 progress.advance(task_id)
     else:
         for index, image in enumerate(images, start=1):
-            console.print(f"[{index}/{len(images)}] {image.name}")
+            if not detached:
+                console.print(f"{_time_marker()} [{index}/{len(images)}] {image.name}")
             result = _process_one(
                 config,
                 client,
@@ -127,11 +161,12 @@ def run_batch(
                 previous_answers,
                 overwrite=overwrite,
             )
-            _record_result(result, previous_answers, results)
-            if result.status == "failed":
-                console.print(f"FAILED {image.name}: {result.error}")
+            _record_result(result, previous_answers, results, log_file=log_file)
+            if not detached:
+                _print_interactive_result(console, result, log_file)
 
-    return BatchResult(results=results)
+    _write_log(log_file, _summary_line(results))
+    return BatchResult(results=results, log_file=log_file)
 
 
 def discover_images(images_dir: Path, supported_extensions: Sequence[str]) -> list[Path]:
@@ -176,19 +211,37 @@ def _process_one(
 
     try:
         payload = _build_input_content(config, image, previous_answers)
-        response = client.responses.create(
+        response = client.chat.completions.create(
             model=config.server.model,
-            instructions=instruction,
-            input=[{"role": "user", "content": payload}],
+            messages=[
+                {"role": "system", "content": instruction},
+                {"role": "user", "content": payload},
+            ],
         )
-        answer = json.loads(response.output_text.strip())
+        answer_text = _completion_content(response)
+        try:
+            answer = parse_json_answer(answer_text)
+        except JSONDecodeError as exc:
+            return ImageResult(
+                image=image,
+                output=output_path,
+                status="failed",
+                error=f"Invalid JSON response: {exc}. Response preview: {_preview(answer_text)}",
+                debug=f"Raw assistant response:\n{answer_text}",
+            )
         output_path.write_text(
             json.dumps(answer, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
         return ImageResult(image=image, output=output_path, status="processed")
     except Exception as exc:  # noqa: BLE001 - batch mode must continue after per-image failures.
-        return ImageResult(image=image, output=output_path, status="failed", error=str(exc))
+        return ImageResult(
+            image=image,
+            output=output_path,
+            status="failed",
+            error=f"{type(exc).__name__}: {exc}",
+            debug=traceback.format_exc(),
+        )
 
 
 def _build_input_content(
@@ -198,16 +251,35 @@ def _build_input_content(
 ) -> list[dict[str, Any]]:
     content: list[dict[str, Any]] = [
         {
-            "type": "input_text",
+            "type": "text",
             "text": "Recognize the material of the drilled rock shown in this image. Return valid JSON only.",
         }
     ]
 
     context = _context_payload(config, previous_answers)
     if context is not None:
-        content.append({"type": "input_text", "text": context})
+        content.append({"type": "text", "text": context})
 
-    content.append({"type": "input_image", "image_url": _image_data_url(image)})
+    content.append({"type": "image_url", "image_url": {"url": _image_data_url(image)}})
+    return content
+
+
+def parse_json_answer(answer_text: str) -> Any:
+    text = answer_text.strip()
+    fenced = FENCED_JSON_RE.match(text)
+    if fenced:
+        text = fenced.group(1).strip()
+    return json.loads(text)
+
+
+def _completion_content(response: ResponseProtocol) -> str:
+    if not response.choices:
+        raise RuntimeError("Chat completions response did not include any choices")
+
+    content = response.choices[0].message.content
+    if content is None:
+        raise RuntimeError("Chat completions response message did not include text content")
+
     return content
 
 
@@ -235,11 +307,64 @@ def _record_result(
     result: ImageResult,
     previous_answers: list[Any],
     results: list[ImageResult],
+    *,
+    log_file: Path,
 ) -> None:
     results.append(result)
+    _write_result_log(log_file, result)
     if result.status != "processed":
         return
     try:
         previous_answers.append(json.loads(result.output.read_text(encoding="utf-8")))
     except json.JSONDecodeError:
-        print(f"Could not reload output JSON for context: {result.output}", file=sys.stderr)
+        message = f"Could not reload output JSON for context: {result.output}"
+        _write_log(log_file, message)
+        print(message, file=sys.stderr)
+
+
+def _print_interactive_result(console: Console, result: ImageResult, log_file: Path) -> None:
+    if result.status == "processed":
+        console.print(f"{_time_marker()} OK {result.image.name} -> {result.output}")
+    elif result.status == "skipped":
+        console.print(f"{_time_marker()} SKIP {result.image.name} -> {result.output}")
+    else:
+        console.print(f"{_time_marker()} FAILED {result.image.name}: {result.error}")
+        console.print(f"{_time_marker()} See log: {log_file}")
+
+
+def _write_result_log(log_file: Path, result: ImageResult) -> None:
+    if result.status == "processed":
+        _write_log(log_file, f"PROCESSED image={result.image} output={result.output}")
+    elif result.status == "skipped":
+        _write_log(log_file, f"SKIPPED image={result.image} output={result.output}")
+    else:
+        _write_log(
+            log_file,
+            f"FAILED image={result.image} output={result.output} error={result.error}",
+        )
+        if result.debug:
+            _write_log(log_file, result.debug)
+
+
+def _write_log(log_file: Path, message: str) -> None:
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    with log_file.open("a", encoding="utf-8") as file:
+        file.write(f"{_time_marker()} {message}\n")
+
+
+def _time_marker() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def _summary_line(results: Sequence[ImageResult]) -> str:
+    processed = sum(1 for result in results if result.status == "processed")
+    skipped = sum(1 for result in results if result.status == "skipped")
+    failed = sum(1 for result in results if result.status == "failed")
+    return f"Run finished. processed={processed} skipped={skipped} failed={failed}"
+
+
+def _preview(value: str, *, limit: int = 2000) -> str:
+    compact = value.replace("\n", "\\n")
+    if len(compact) <= limit:
+        return compact
+    return f"{compact[:limit]}..."

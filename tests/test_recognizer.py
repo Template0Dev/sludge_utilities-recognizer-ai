@@ -15,29 +15,45 @@ from shlam_ai_recognizer.config import (
     ServerConfig,
 )
 from shlam_ai_recognizer.recognizer import discover_images, output_path_for, run_batch
+from shlam_ai_recognizer.recognizer import parse_json_answer
 
 
 @dataclass
-class FakeResponse:
-    output_text: str
+class FakeMessage:
+    content: str | None
 
 
-class FakeResponses:
+@dataclass
+class FakeChoice:
+    message: FakeMessage
+
+
+@dataclass
+class FakeCompletionResponse:
+    choices: list[FakeChoice]
+
+
+class FakeCompletions:
     def __init__(self, outputs: list[str]) -> None:
         self.outputs = outputs
         self.calls: list[dict[str, Any]] = []
 
-    def create(self, **kwargs: Any) -> FakeResponse:
+    def create(self, **kwargs: Any) -> FakeCompletionResponse:
         self.calls.append(kwargs)
         output = self.outputs.pop(0)
         if output == "__raise__":
             raise RuntimeError("server failed")
-        return FakeResponse(output)
+        return FakeCompletionResponse(choices=[FakeChoice(message=FakeMessage(content=output))])
+
+
+class FakeChat:
+    def __init__(self, outputs: list[str]) -> None:
+        self.completions = FakeCompletions(outputs)
 
 
 class FakeClient:
     def __init__(self, outputs: list[str]) -> None:
-        self.responses = FakeResponses(outputs)
+        self.chat = FakeChat(outputs)
 
 
 def make_config(tmp_path: Path, *, context_enabled: bool = True) -> AppConfig:
@@ -80,6 +96,12 @@ def test_discover_images_sorts_and_filters(tmp_path: Path) -> None:
     ]
 
 
+def test_parse_json_answer_accepts_markdown_json_fence() -> None:
+    assert parse_json_answer('```json\n{"material": "argillite"}\n```') == {
+        "material": "argillite"
+    }
+
+
 def test_run_batch_writes_answer_only_json_and_context(tmp_path: Path) -> None:
     config = make_config(tmp_path)
     write_image(config.paths.images_dir / "one.jpg")
@@ -98,8 +120,12 @@ def test_run_batch_writes_answer_only_json_and_context(tmp_path: Path) -> None:
     second_output = config.paths.output_dir / "two.jpg-анализ.json"
     assert json.loads(first_output.read_text(encoding="utf-8")) == {"material": "sandstone"}
     assert json.loads(second_output.read_text(encoding="utf-8")) == {"material": "limestone"}
-    second_content = client.responses.calls[1]["input"][0]["content"]
+    second_call = client.chat.completions.calls[1]
+    assert second_call["messages"][0] == {"role": "system", "content": "Return JSON only."}
+    second_content = second_call["messages"][1]["content"]
     assert any("sandstone" in part.get("text", "") for part in second_content)
+    assert second_content[-1]["type"] == "image_url"
+    assert second_content[-1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
 
 
 def test_run_batch_skips_existing_by_default(tmp_path: Path) -> None:
@@ -117,7 +143,7 @@ def test_run_batch_skips_existing_by_default(tmp_path: Path) -> None:
     )
 
     assert result.results[0].status == "skipped"
-    assert client.responses.calls == []
+    assert client.chat.completions.calls == []
     assert json.loads(output.read_text(encoding="utf-8")) == {"existing": True}
 
 
@@ -135,6 +161,11 @@ def test_run_batch_continues_after_invalid_json_and_exits_nonzero(tmp_path: Path
     )
 
     assert result.exit_code == 1
+    assert result.log_file == config.paths.output_dir / "shlam-ai-recognizer.log"
     assert [item.status for item in result.results] == ["failed", "processed"]
     assert not (config.paths.output_dir / "one.jpg-анализ.json").exists()
     assert (config.paths.output_dir / "two.jpg-анализ.json").exists()
+    log_text = result.log_file.read_text(encoding="utf-8")
+    assert "Invalid JSON response" in log_text
+    assert "Raw assistant response:" in log_text
+    assert "not json" in log_text

@@ -2,6 +2,7 @@
 .env
 config.toml
 .python-version.local
+.vscode
 
 __pycache__/
 *.py[cod]

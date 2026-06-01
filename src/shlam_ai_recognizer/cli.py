@@ -34,6 +34,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Disable rich progress rendering.",
     )
+    run_parser.add_argument(
+        "--detached",
+        action="store_true",
+        help="Run in non-interactive mode: no progress bar or per-image console messages.",
+    )
 
     return parser
 
@@ -50,6 +55,7 @@ def main(argv: list[str] | None = None) -> int:
                 config,
                 overwrite=args.overwrite,
                 no_progress=args.no_progress,
+                detached=args.detached,
                 console=console,
             )
         except (ConfigError, RuntimeError) as exc:
@@ -60,6 +66,8 @@ def main(argv: list[str] | None = None) -> int:
         skipped = sum(1 for item in result.results if item.status == "skipped")
         failed = result.failed_count
         console.print(f"Done. processed={processed} skipped={skipped} failed={failed}")
+        if result.log_file is not None:
+            console.print(f"Log: {result.log_file}")
         return result.exit_code
 
     parser.print_help(sys.stderr)
