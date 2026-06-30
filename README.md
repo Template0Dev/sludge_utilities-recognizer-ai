@@ -1,4 +1,4 @@
-# shlam-ai-recognizer
+# recognizer-ai
 
 Sequential batch analyzer for drilled rock material images. The app sends images to a custom OpenAI-compatible server through the Chat Completions API and writes one JSON analysis file per image.
 
@@ -26,36 +26,36 @@ Place images in:
 input/images
 ```
 
-Create the system prompt configured by `paths.instruction_file`, normally:
+Create the prompt files configured by `paths.instruction_files`, normally:
 
 ```text
 input/instructions/system.md
 ```
 
-The prompt should instruct the model to return valid JSON. The application validates JSON syntax but does not enforce a material schema.
+Prompt files are injected into each request in the same order they appear in `config.toml`, alongside the image. The prompts should instruct the model to return valid JSON. The application validates JSON syntax but does not enforce a material schema.
 
 ## Run
 
 ```bash
-uv run shlam-ai-recognizer run --config config.toml
+uv run recognizer-ai run --config config.toml
 ```
 
 The app processes images sequentially in sorted order. Existing output files are skipped by default. To regenerate them:
 
 ```bash
-uv run shlam-ai-recognizer run --config config.toml --overwrite
+uv run recognizer-ai run --config config.toml --overwrite
 ```
 
 Disable the progress bar explicitly:
 
 ```bash
-uv run shlam-ai-recognizer run --config config.toml --no-progress
+uv run recognizer-ai run --config config.toml --no-progress
 ```
 
 Run in detached non-interactive mode:
 
 ```bash
-uv run shlam-ai-recognizer run --config config.toml --detached
+uv run recognizer-ai run --config config.toml --detached
 ```
 
 Default mode is interactive: it shows a progress bar plus timestamped per-image messages. Detached mode suppresses per-image console messages and writes run details to the log file in the output directory.
@@ -73,7 +73,7 @@ Only the parsed model answer is saved. If one image fails or returns invalid JSO
 Errors and debug details are written to:
 
 ```text
-output/shlam-ai-recognizer.log
+output/recognizer-ai.log
 ```
 
 For invalid JSON responses, the log includes the raw assistant response.

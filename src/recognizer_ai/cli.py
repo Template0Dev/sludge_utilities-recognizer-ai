@@ -12,7 +12,7 @@ from .recognizer import run_batch
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="shlam-ai-recognizer",
+        prog="recognizer-ai",
         description="Analyze drilled rock material images with an OpenAI-compatible server.",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)

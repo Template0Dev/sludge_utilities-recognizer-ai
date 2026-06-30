@@ -23,7 +23,7 @@ from .config import AppConfig
 
 
 OUTPUT_SUFFIX = "-анализ.json"
-LOG_FILE_NAME = "shlam-ai-recognizer.log"
+LOG_FILE_NAME = "recognizer-ai.log"
 FENCED_JSON_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL | re.IGNORECASE)
 
 
@@ -33,6 +33,7 @@ class MessageProtocol(Protocol):
 
 class ChoiceProtocol(Protocol):
     message: MessageProtocol
+    finish_reason: str | None
 
 
 class ResponseProtocol(Protocol):
@@ -106,9 +107,7 @@ def run_batch(
     _write_log(log_file, f"Output directory: {config.paths.output_dir}")
     _write_log(log_file, f"Model: {config.server.model}")
 
-    instruction = config.paths.instruction_file.read_text(encoding="utf-8").strip()
-    if not instruction:
-        raise RuntimeError(f"Instruction file is empty: {config.paths.instruction_file}")
+    prompt_texts = _read_prompt_files(config.paths.instruction_files)
 
     images = discover_images(config.paths.images_dir, config.processing.supported_extensions)
     if not images:
@@ -141,7 +140,7 @@ def run_batch(
                 result = _process_one(
                     config,
                     client,
-                    instruction,
+                    prompt_texts,
                     image,
                     previous_answers,
                     overwrite=overwrite,
@@ -156,7 +155,7 @@ def run_batch(
             result = _process_one(
                 config,
                 client,
-                instruction,
+                prompt_texts,
                 image,
                 previous_answers,
                 overwrite=overwrite,
@@ -190,16 +189,17 @@ def _validate_inputs(config: AppConfig) -> None:
         raise RuntimeError(f"Images directory does not exist: {config.paths.images_dir}")
     if not config.paths.images_dir.is_dir():
         raise RuntimeError(f"Images path is not a directory: {config.paths.images_dir}")
-    if not config.paths.instruction_file.exists():
-        raise RuntimeError(f"Instruction file does not exist: {config.paths.instruction_file}")
-    if not config.paths.instruction_file.is_file():
-        raise RuntimeError(f"Instruction path is not a file: {config.paths.instruction_file}")
+    for prompt_file in config.paths.instruction_files:
+        if not prompt_file.exists():
+            raise RuntimeError(f"Instruction file does not exist: {prompt_file}")
+        if not prompt_file.is_file():
+            raise RuntimeError(f"Instruction path is not a file: {prompt_file}")
 
 
 def _process_one(
     config: AppConfig,
     client: ClientProtocol,
-    instruction: str,
+    prompt_texts: Sequence[str],
     image: Path,
     previous_answers: Sequence[Any],
     *,
@@ -210,14 +210,23 @@ def _process_one(
         return ImageResult(image=image, output=output_path, status="skipped")
 
     try:
-        payload = _build_input_content(config, image, previous_answers)
+        payload = _build_input_content(config, prompt_texts, image, previous_answers)
+        request = _chat_completion_request(config, payload)
         response = client.chat.completions.create(
-            model=config.server.model,
-            messages=[
-                {"role": "system", "content": instruction},
-                {"role": "user", "content": payload},
-            ],
+            **request,
         )
+        finish_reason = _finish_reason(response)
+        if finish_reason == "length":
+            return ImageResult(
+                image=image,
+                output=output_path,
+                status="failed",
+                error=(
+                    "Response was truncated by the server/model token limit "
+                    "(finish_reason=length). Increase server.max_tokens in config.toml."
+                ),
+                debug=_response_debug(response),
+            )
         answer_text = _completion_content(response)
         try:
             answer = parse_json_answer(answer_text)
@@ -227,7 +236,7 @@ def _process_one(
                 output=output_path,
                 status="failed",
                 error=f"Invalid JSON response: {exc}. Response preview: {_preview(answer_text)}",
-                debug=f"Raw assistant response:\n{answer_text}",
+                debug=_response_debug(response),
             )
         output_path.write_text(
             json.dumps(answer, ensure_ascii=False, indent=2) + "\n",
@@ -244,16 +253,35 @@ def _process_one(
         )
 
 
+def _chat_completion_request(
+    config: AppConfig,
+    payload: list[dict[str, Any]],
+) -> dict[str, Any]:
+    request: dict[str, Any] = {
+        "model": config.server.model,
+        "messages": [
+            {"role": "user", "content": payload},
+        ],
+    }
+
+    if config.server.max_tokens is not None:
+        request["max_tokens"] = config.server.max_tokens
+    if config.server.temperature is not None:
+        request["temperature"] = config.server.temperature
+    if config.server.response_format_json:
+        request["response_format"] = {"type": "json_object"}
+
+    return request
+
+
 def _build_input_content(
     config: AppConfig,
+    prompt_texts: Sequence[str],
     image: Path,
     previous_answers: Sequence[Any],
 ) -> list[dict[str, Any]]:
     content: list[dict[str, Any]] = [
-        {
-            "type": "text",
-            "text": "Recognize the material of the drilled rock shown in this image. Return valid JSON only.",
-        }
+        {"type": "text", "text": prompt_text} for prompt_text in prompt_texts
     ]
 
     context = _context_payload(config, previous_answers)
@@ -262,6 +290,16 @@ def _build_input_content(
 
     content.append({"type": "image_url", "image_url": {"url": _image_data_url(image)}})
     return content
+
+
+def _read_prompt_files(prompt_files: Sequence[Path]) -> list[str]:
+    prompt_texts: list[str] = []
+    for prompt_file in prompt_files:
+        prompt_text = prompt_file.read_text(encoding="utf-8").strip()
+        if not prompt_text:
+            raise RuntimeError(f"Instruction file is empty: {prompt_file}")
+        prompt_texts.append(prompt_text)
+    return prompt_texts
 
 
 def parse_json_answer(answer_text: str) -> Any:
@@ -281,6 +319,21 @@ def _completion_content(response: ResponseProtocol) -> str:
         raise RuntimeError("Chat completions response message did not include text content")
 
     return content
+
+
+def _finish_reason(response: ResponseProtocol) -> str | None:
+    if not response.choices:
+        return None
+    return getattr(response.choices[0], "finish_reason", None)
+
+
+def _response_debug(response: ResponseProtocol) -> str:
+    try:
+        answer_text = _completion_content(response)
+    except RuntimeError as exc:
+        return f"Could not read assistant response: {exc}"
+
+    return f"Raw assistant response:\n{answer_text}"
 
 
 def _context_payload(config: AppConfig, previous_answers: Sequence[Any]) -> str | None:

@@ -1,5 +1,5 @@
 [project]
-name = "shlam-ai-recognizer"
+name = "recognizer-ai"
 version = "0.1.0"
 description = "Sequential image analyzer for drilled rock material recognition via an OpenAI-compatible server."
 readme = "README.md"
@@ -11,7 +11,7 @@ dependencies = [
 ]
 
 [project.scripts]
-shlam-ai-recognizer = "shlam_ai_recognizer.cli:main"
+recognizer-ai = "recognizer_ai.cli:main"
 
 [dependency-groups]
 dev = [

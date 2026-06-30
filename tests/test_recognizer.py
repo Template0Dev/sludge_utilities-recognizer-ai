@@ -5,17 +5,18 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
 from rich.console import Console
 
-from shlam_ai_recognizer.config import (
+from recognizer_ai.config import (
     AppConfig,
     ContextConfig,
     PathsConfig,
     ProcessingConfig,
     ServerConfig,
 )
-from shlam_ai_recognizer.recognizer import discover_images, output_path_for, run_batch
-from shlam_ai_recognizer.recognizer import parse_json_answer
+from recognizer_ai.recognizer import discover_images, output_path_for, run_batch
+from recognizer_ai.recognizer import parse_json_answer
 
 
 @dataclass
@@ -26,6 +27,7 @@ class FakeMessage:
 @dataclass
 class FakeChoice:
     message: FakeMessage
+    finish_reason: str | None = None
 
 
 @dataclass
@@ -43,6 +45,15 @@ class FakeCompletions:
         output = self.outputs.pop(0)
         if output == "__raise__":
             raise RuntimeError("server failed")
+        if output == "__length__":
+            return FakeCompletionResponse(
+                choices=[
+                    FakeChoice(
+                        message=FakeMessage(content='{"material": "truncated"'),
+                        finish_reason="length",
+                    )
+                ]
+            )
         return FakeCompletionResponse(choices=[FakeChoice(message=FakeMessage(content=output))])
 
 
@@ -56,21 +67,30 @@ class FakeClient:
         self.chat = FakeChat(outputs)
 
 
-def make_config(tmp_path: Path, *, context_enabled: bool = True) -> AppConfig:
+def make_config(
+    tmp_path: Path,
+    *,
+    context_enabled: bool = True,
+    prompt_texts: tuple[str, ...] = ("Return JSON only.",),
+) -> AppConfig:
     images_dir = tmp_path / "input/images"
     output_dir = tmp_path / "output"
-    instruction_file = tmp_path / "input/instructions/system.md"
+    instructions_dir = tmp_path / "input/instructions"
     images_dir.mkdir(parents=True)
     output_dir.mkdir()
-    instruction_file.parent.mkdir(parents=True)
-    instruction_file.write_text("Return JSON only.", encoding="utf-8")
+    instructions_dir.mkdir(parents=True)
+    instruction_files: list[Path] = []
+    for index, prompt_text in enumerate(prompt_texts, start=1):
+        instruction_file = instructions_dir / f"prompt-{index}.md"
+        instruction_file.write_text(prompt_text, encoding="utf-8")
+        instruction_files.append(instruction_file)
 
     return AppConfig(
         server=ServerConfig(base_url="https://example.test/v1", model="vision-model"),
         paths=PathsConfig(
             images_dir=images_dir,
             output_dir=output_dir,
-            instruction_file=instruction_file,
+            instruction_files=tuple(instruction_files),
         ),
         context=ContextConfig(enabled=context_enabled, last_results_limit=1),
         processing=ProcessingConfig(supported_extensions=(".jpg", ".png"), skip_existing=True),
@@ -121,11 +141,71 @@ def test_run_batch_writes_answer_only_json_and_context(tmp_path: Path) -> None:
     assert json.loads(first_output.read_text(encoding="utf-8")) == {"material": "sandstone"}
     assert json.loads(second_output.read_text(encoding="utf-8")) == {"material": "limestone"}
     second_call = client.chat.completions.calls[1]
-    assert second_call["messages"][0] == {"role": "system", "content": "Return JSON only."}
-    second_content = second_call["messages"][1]["content"]
+    assert len(second_call["messages"]) == 1
+    assert second_call["messages"][0]["role"] == "user"
+    second_content = second_call["messages"][0]["content"]
+    assert second_content[0] == {"type": "text", "text": "Return JSON only."}
     assert any("sandstone" in part.get("text", "") for part in second_content)
     assert second_content[-1]["type"] == "image_url"
     assert second_content[-1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+
+
+def test_run_batch_injects_instruction_files_in_config_order(tmp_path: Path) -> None:
+    config = make_config(
+        tmp_path,
+        prompt_texts=("First prompt.", "Second prompt.", "Third prompt."),
+    )
+    write_image(config.paths.images_dir / "one.jpg")
+    client = FakeClient(['{"material": "sandstone"}'])
+
+    result = run_batch(
+        config,
+        no_progress=True,
+        client_factory=lambda _config: client,
+        console=Console(file=None, force_terminal=False),
+    )
+
+    assert result.exit_code == 0
+    content = client.chat.completions.calls[0]["messages"][0]["content"]
+    assert content[:3] == [
+        {"type": "text", "text": "First prompt."},
+        {"type": "text", "text": "Second prompt."},
+        {"type": "text", "text": "Third prompt."},
+    ]
+    assert content[-1]["type"] == "image_url"
+
+
+def test_run_batch_fails_for_empty_instruction_file(tmp_path: Path) -> None:
+    config = make_config(tmp_path, prompt_texts=("",))
+    write_image(config.paths.images_dir / "one.jpg")
+    client = FakeClient(['{"material": "sandstone"}'])
+
+    with pytest.raises(RuntimeError, match="Instruction file is empty"):
+        run_batch(
+            config,
+            no_progress=True,
+            client_factory=lambda _config: client,
+            console=Console(file=None, force_terminal=False),
+        )
+
+    assert client.chat.completions.calls == []
+
+
+def test_run_batch_fails_for_missing_instruction_file(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    config.paths.instruction_files[0].unlink()
+    write_image(config.paths.images_dir / "one.jpg")
+    client = FakeClient(['{"material": "sandstone"}'])
+
+    with pytest.raises(RuntimeError, match="Instruction file does not exist"):
+        run_batch(
+            config,
+            no_progress=True,
+            client_factory=lambda _config: client,
+            console=Console(file=None, force_terminal=False),
+        )
+
+    assert client.chat.completions.calls == []
 
 
 def test_run_batch_skips_existing_by_default(tmp_path: Path) -> None:
@@ -161,7 +241,7 @@ def test_run_batch_continues_after_invalid_json_and_exits_nonzero(tmp_path: Path
     )
 
     assert result.exit_code == 1
-    assert result.log_file == config.paths.output_dir / "shlam-ai-recognizer.log"
+    assert result.log_file == config.paths.output_dir / "recognizer-ai.log"
     assert [item.status for item in result.results] == ["failed", "processed"]
     assert not (config.paths.output_dir / "one.jpg-анализ.json").exists()
     assert (config.paths.output_dir / "two.jpg-анализ.json").exists()
@@ -169,3 +249,23 @@ def test_run_batch_continues_after_invalid_json_and_exits_nonzero(tmp_path: Path
     assert "Invalid JSON response" in log_text
     assert "Raw assistant response:" in log_text
     assert "not json" in log_text
+
+
+def test_run_batch_reports_truncated_response(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    write_image(config.paths.images_dir / "one.jpg")
+    client = FakeClient(["__length__"])
+
+    result = run_batch(
+        config,
+        no_progress=True,
+        client_factory=lambda _config: client,
+        console=Console(file=None, force_terminal=False),
+    )
+
+    assert result.exit_code == 1
+    assert result.results[0].status == "failed"
+    assert "finish_reason=length" in (result.results[0].error or "")
+    log_text = result.log_file.read_text(encoding="utf-8")
+    assert "Raw assistant response:" in log_text
+    assert "truncated" in log_text

@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from shlam_ai_recognizer.cli import main
+from recognizer_ai.cli import main
 
 
 def test_cli_help_returns_zero() -> None:

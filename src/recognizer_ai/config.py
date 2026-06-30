@@ -14,13 +14,16 @@ class ServerConfig:
     model: str
     timeout_seconds: float = 120
     max_retries: int = 2
+    max_tokens: int | None = None
+    temperature: float | None = None
+    response_format_json: bool = False
 
 
 @dataclass(frozen=True)
 class PathsConfig:
     images_dir: Path = Path("input/images")
     output_dir: Path = Path("output")
-    instruction_file: Path = Path("input/instructions/system.md")
+    instruction_files: tuple[Path, ...] = (Path("input/instructions/system.md"),)
 
 
 @dataclass(frozen=True)
@@ -70,14 +73,14 @@ def load_config(path: Path) -> AppConfig:
             model=model,
             timeout_seconds=float(server_raw.get("timeout_seconds", 120)),
             max_retries=int(server_raw.get("max_retries", 2)),
+            max_tokens=_optional_positive_int(server_raw.get("max_tokens"), "server.max_tokens"),
+            temperature=_optional_float(server_raw.get("temperature"), "server.temperature"),
+            response_format_json=bool(server_raw.get("response_format_json", False)),
         ),
         paths=PathsConfig(
             images_dir=_resolve_path(base_dir, paths_raw.get("images_dir", "input/images")),
             output_dir=_resolve_path(base_dir, paths_raw.get("output_dir", "output")),
-            instruction_file=_resolve_path(
-                base_dir,
-                paths_raw.get("instruction_file", "input/instructions/system.md"),
-            ),
+            instruction_files=_instruction_files(base_dir, paths_raw),
         ),
         context=ContextConfig(
             enabled=bool(context_raw.get("enabled", True)),
@@ -111,6 +114,27 @@ def _resolve_path(base_dir: Path, value: object) -> Path:
     return path.resolve()
 
 
+def _instruction_files(base_dir: Path, paths_raw: dict[str, object]) -> tuple[Path, ...]:
+    value = paths_raw.get("instruction_files")
+    if value is None:
+        return (
+            _resolve_path(
+                base_dir,
+                paths_raw.get("instruction_file", "input/instructions/system.md"),
+            ),
+        )
+
+    if not isinstance(value, list | tuple) or not value:
+        raise ConfigError("paths.instruction_files must be a non-empty list")
+
+    paths: list[Path] = []
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            raise ConfigError("paths.instruction_files must contain non-empty strings")
+        paths.append(_resolve_path(base_dir, item))
+    return tuple(paths)
+
+
 def _extensions(value: object) -> tuple[str, ...]:
     if not isinstance(value, list | tuple) or not value:
         raise ConfigError("processing.supported_extensions must be a non-empty list")
@@ -131,3 +155,21 @@ def _non_negative_int(value: object, name: str) -> int:
     if integer < 0:
         raise ConfigError(f"{name} must be greater than or equal to 0")
     return integer
+
+
+def _optional_positive_int(value: object, name: str) -> int | None:
+    if value is None:
+        return None
+    integer = int(value)
+    if integer <= 0:
+        raise ConfigError(f"{name} must be greater than 0")
+    return integer
+
+
+def _optional_float(value: object, name: str) -> float | None:
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"{name} must be a number") from exc
