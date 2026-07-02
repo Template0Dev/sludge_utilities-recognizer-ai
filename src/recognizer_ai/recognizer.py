@@ -181,7 +181,7 @@ def discover_images(images_dir: Path, supported_extensions: Sequence[str]) -> li
 
 
 def output_path_for(output_dir: Path, image: Path) -> Path:
-    return output_dir / f"{image.name}{OUTPUT_SUFFIX}"
+    return output_dir / f"{image.stem}{OUTPUT_SUFFIX}"
 
 
 def _validate_inputs(config: AppConfig) -> None:
